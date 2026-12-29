@@ -1,0 +1,7 @@
+box.blend*
+meta.json
+ledmax.json
+box.bin
+*.npy
+out/
+__pycache__/
