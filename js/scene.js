@@ -289,7 +289,7 @@ function init(modelData, maps) {
                 vC = color * on * k;
                 vec4 mv = modelViewMatrix * vec4(p, 1.0);
                 gl_Position = projectionMatrix * mv;
-                gl_PointSize = size * projectionMatrix[1][1] * uH * 0.5 / -mv.z;
+                gl_PointSize = size * length(modelViewMatrix[0].xyz) * projectionMatrix[1][1] * uH * 0.5 / -mv.z;
                 if (aKind > 0.5) { vec4 h = projectionMatrix * modelViewMatrix * vec4(hit, 1.0); gl_Position.z = (h.z / h.w - 0.0004) * gl_Position.w; }
                 if (!show || on < 0.002) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             }`,
@@ -330,12 +330,34 @@ function init(modelData, maps) {
     if (totalEl) totalEl.textContent = String(parts.length).padStart(2, '0');
 
     // ---------- layout ----------
-    const view = { w: 1, h: 1, dist: 14, small: false, spread: 1, tan: Math.tan(THREE.MathUtils.degToRad(15)) };
+    // Final pose, shared by the timeline and by fitBeside() below.
+    const YAW = -0.5, PITCH = -0.03, SWAY = 0.12, CAM_Y = -0.45, LOOK_Y = 0.3;
+    const phone = window.matchMedia('(max-width: 760px)'); // same breakpoint as the stylesheet
+    const view = { w: 1, h: 1, dist: 14, small: false, spread: 1, tan: Math.tan(THREE.MathUtils.degToRad(15)), endX: 0, endScale: 1 };
+    const outline = []; // outermost points of every part of the finished box, in the model's own space
+    parts.forEach(pt => {
+        pt.obj.position.copy(pt.home);
+        pt.obj.quaternion.copy(pt.qHome);
+    });
+    model.updateMatrixWorld(true); // the model hasn't been moved yet, so world space is its own space
+    {
+        const DIRS = Array.from({ length: 16 }, (_, i) => [Math.cos(i * Math.PI / 8), Math.sin(i * Math.PI / 8)]);
+        const v = new THREE.Vector3();
+        parts.forEach(pt => pt.obj.children.forEach(mesh => {
+            if (mesh.isInstancedMesh) return;
+            const far = DIRS.map(() => ({ d: -Infinity, at: new THREE.Vector3() })), pos = mesh.geometry.attributes.position;
+            for (let i = 0; i < pos.count; i++) {
+                v.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+                for (let k = 0; k < 16; k++) { const d = v.x * DIRS[k][0] + v.z * DIRS[k][1]; if (d > far[k].d) { far[k].d = d; far[k].at.copy(v); } }
+            }
+            far.forEach(f => outline.push(f.at));
+        }));
+    }
     function resize() {
         const w = stage.clientWidth, h = stage.clientHeight;
         if (!w || !h) return;
         view.w = w; view.h = h;
-        view.small = w < 760;
+        view.small = phone.matches;
         renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, view.small ? 1.75 : 2));
         renderer.setSize(w, h, false);
         haloMat.uniforms.uH.value = renderer.domElement.height;
@@ -345,8 +367,39 @@ function init(modelData, maps) {
         const fitH = view.small ? 7.6 : 7.7, fitW = 7.8;
         view.dist = Math.max(fitH / 2 / view.tan, fitW / 2 / (view.tan * camera.aspect));
         view.spread = THREE.MathUtils.clamp(camera.aspect / 1.6, 0.42, 1.05);
+        fitBeside();
+    }
+
+    // Where the finished box stands next to the text: its usual place if there is room,
+    // otherwise further right, and smaller only when that still isn't enough.
+    function fitBeside() {
+        view.endX = view.dist * view.tan * camera.aspect * 0.42;
+        view.endScale = 1;
+        if (view.small || !storyEl) return;
+        const left = stage.getBoundingClientRect().left;
+        const textEnd = Math.max(...[...storyEl.querySelectorAll('p, .btn, .story-title em')].map(el => el.getBoundingClientRect().right - left));
+        const unit = 2 * view.tan / view.h; // world size of one pixel, per unit of distance
+        const from = (textEnd + 24 - view.w / 2) * unit, to = (view.w / 2 - 10) * unit;
+        const look = new THREE.Vector3(0, LOOK_Y - CAM_Y, -view.dist).normalize();
+        const spots = [];
+        [-SWAY, 0, SWAY].forEach(sway => { // the box turns a little with the mouse
+            const turn = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(PITCH, YAW + sway, 0));
+            outline.forEach(c => spots.push(c.clone().applyMatrix4(turn)));
+        });
+        for (let s = 1; s >= 0.5; s -= 0.01) {
+            let min = -Infinity, max = Infinity;
+            spots.forEach(c => {
+                const depth = (c.y * s - CAM_Y) * look.y + (c.z * s - view.dist) * look.z;
+                min = Math.max(min, from * depth - c.x * s);
+                max = Math.min(max, to * depth - c.x * s);
+            });
+            view.endScale = s;
+            if (min <= max) { view.endX = THREE.MathUtils.clamp(view.endX, min, max); return; }
+            if (s < 0.51) view.endX = max; // no room at all: keep it on screen
+        }
     }
     new ResizeObserver(resize).observe(stage);
+    if (storyEl) new ResizeObserver(fitBeside).observe(storyEl); // the text changes size with the language
     resize();
 
     // ---------- input / visibility ----------
@@ -418,20 +471,19 @@ function init(modelData, maps) {
         }
 
         // Model pose
-        model.rotation.y = lerp(0.85, -0.5, aE) + (1 - a) * Math.sin(time * 0.15) * 0.12 * float + state.mxs * 0.12;
-        model.rotation.x = lerp(0.16, -0.03, aE) + state.mys * 0.05 + (view.small ? 0.11 * shift : 0); // phones: the box moves up, so tip it to keep the floor in view
+        model.rotation.y = lerp(0.85, YAW, aE) + (1 - a) * Math.sin(time * 0.15) * 0.12 * float + state.mxs * SWAY;
+        model.rotation.x = lerp(0.16, PITCH, aE) + state.mys * 0.05 + (view.small ? 0.11 * shift : 0); // phones: the box moves up, so tip it to keep the floor in view
         const dist = view.dist * lerp(view.small ? 1.25 : 1.55, 1.0, aE);
-        const halfW = dist * view.tan * camera.aspect;
         const halfH = dist * view.tan;
         if (view.small) {
             model.position.set(0, shift * halfH * 0.4, 0);
             model.scale.setScalar(1 - 0.36 * shift);
         } else {
-            model.position.set(shift * halfW * 0.42, 0, 0);
-            model.scale.setScalar(1);
+            model.position.set(shift * view.endX, 0, 0);
+            model.scale.setScalar(lerp(1, view.endScale, shift));
         }
-        camera.position.set(0, lerp(1.7, -0.45, aE), dist);
-        camera.lookAt(0, lerp(0.25, 0.3, aE), 0);
+        camera.position.set(0, lerp(1.7, CAM_Y, aE), dist);
+        camera.lookAt(0, lerp(0.25, LOOK_Y, aE), 0);
 
         // Lights on
         if (Math.abs(L - state.lastL) > 0.0005) {
@@ -470,7 +522,7 @@ function init(modelData, maps) {
         }
 
         // The shadow map costs as much as the picture itself, so skip it while the box stands still.
-        const pose = model.rotation.y + model.rotation.x * 7 + model.position.x + model.position.y * 3;
+        const pose = model.rotation.y + model.rotation.x * 7 + model.position.x + model.position.y * 3 + model.scale.x * 5;
         if (assembled < parts.length || Math.abs(pose - state.shadowPose) > 0.004) {
             key.shadow.needsUpdate = true;
             state.shadowPose = assembled < parts.length ? Infinity : pose;
